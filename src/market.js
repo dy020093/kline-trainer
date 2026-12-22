@@ -39,8 +39,9 @@ function weekKey(dateText) {
   return `${y}-${m}-${d}`;
 }
 
-export function classifyTrend(candles) {
+export function classifyTrend(candles, options = {}) {
   if (candles.length < 2) return "震荡";
+  const minChange = options.minChange ?? 0.12;
   const start = candles[0].c;
   const end = candles[candles.length - 1].c;
   const change = (end - start) / start;
@@ -51,13 +52,21 @@ export function classifyTrend(candles) {
   const secondHigh = Math.max(...second.map((item) => item.h));
   const firstLow = Math.min(...first.map((item) => item.l));
   const secondLow = Math.min(...second.map((item) => item.l));
-  if (change > 0.12 && secondHigh >= firstHigh && secondLow >= firstLow * 0.98) return "上升";
-  if (change < -0.12 && secondLow <= firstLow && secondHigh <= firstHigh * 1.02) return "下降";
+  const higherHigh = secondHigh >= firstHigh;
+  const higherLow = secondLow >= firstLow * 0.98;
+  const lowerLow = secondLow <= firstLow;
+  const lowerHigh = secondHigh <= firstHigh * 1.02;
+  if (change > minChange && higherHigh && higherLow) return "上升";
+  if (change < -minChange && lowerLow && lowerHigh) return "下降";
+  if (options.structure) {
+    if (change > minChange * 0.5 && higherHigh && secondLow > firstLow) return "上升";
+    if (change < -minChange * 0.5 && lowerLow && secondHigh < firstHigh) return "下降";
+  }
   return "震荡";
 }
 
-export function trendText(candles) {
-  const trend = classifyTrend(candles);
+export function trendText(candles, options) {
+  const trend = classifyTrend(candles, options);
   if (trend === "上升") return "上涨";
   if (trend === "下降") return "下跌";
   return "震荡";

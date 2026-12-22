@@ -3,11 +3,20 @@ import { guides } from "./guides.js";
 import { drawChart, displayCandles, scalePattern } from "./chart.js";
 import { barsToCandles, classifyTrend, loadStatus, loadStock, loadUniverse, normalizeQuery, toWeekly, trendText } from "./market.js";
 
+const HISTORY_VERSION = "cleared-2026-12-22";
+if (localStorage.getItem("kline-trainer-history-version") !== HISTORY_VERSION) {
+  localStorage.removeItem("kline-trainer-score");
+  localStorage.removeItem("kline-trainer-mistakes");
+  localStorage.setItem("kline-trainer-history-version", HISTORY_VERSION);
+}
+
 const state = {
   tab: "single",
   lessonId: singleLessons[0].id,
   lessonByTab: { single: singleLessons[0].id, combo: comboLessons[0].id },
   drill: null,
+  drillTheme: "综合",
+  ruleBreaks: 0,
   longDrill: null,
   library: {
     status: null,
@@ -160,12 +169,17 @@ function startDrill(mode) {
     failed,
     choices: shuffle([lesson.name, ...similarNames(lesson)]),
     picked: "",
-    decision: { trend: "", action: "", stop: "" },
+    decision: emptyDecision(),
     formError: "",
     review: [],
-    revealed: false
+    revealed: false,
+    shownFuture: 0
   };
   render();
+}
+
+function emptyDecision() {
+  return { trend: "", location: "", volume: "", action: "", size: "", stop: "", reason: "" };
 }
 
 function shuffle(list) {
@@ -195,69 +209,267 @@ function requiredStop(action) {
   return "";
 }
 
+function readDecisionForm() {
+  const form = document.querySelector("#decision-form");
+  if (!form || !state.drill) return state.drill?.decision || emptyDecision();
+  const data = new FormData(form);
+  const decision = {
+    trend: String(data.get("trend") || ""),
+    location: String(data.get("location") || ""),
+    volume: String(data.get("volume") || ""),
+    action: String(data.get("action") || ""),
+    size: String(data.get("size") || ""),
+    stop: String(data.get("stop") || ""),
+    reason: String(data.get("reason") || "").trim()
+  };
+  state.drill.decision = decision;
+  return decision;
+}
+
+function locationOf(candles) {
+  const window = candles.slice(-20);
+  const high = Math.max(...window.map((item) => item.h));
+  const low = Math.min(...window.map((item) => item.l));
+  const close = candles[candles.length - 1].c;
+  const pos = (close - low) / Math.max(high - low, 0.0001);
+  if (pos <= 0.4) return "靠近支撑";
+  if (pos >= 0.6) return "靠近压力";
+  return "中间位置";
+}
+
+function volumeOf(candles) {
+  const last = candles[candles.length - 1];
+  if (!last?.v) return "看不清";
+  const prev = candles.slice(-11, -1);
+  const avg = prev.reduce((sum, item) => sum + (item.v || 0), 0) / Math.max(prev.length, 1);
+  if (!avg) return "看不清";
+  if (last.v >= avg * 1.3) return "放大";
+  if (last.v <= avg * 0.7) return "缩小";
+  return "平稳";
+}
+
+function stopLevel(visible, stop) {
+  const window = visible.slice(-10);
+  if (stop === "跌破最近低点") return Math.min(...window.map((item) => item.l));
+  if (stop === "升破最近高点") return Math.max(...window.map((item) => item.h));
+  return null;
+}
+
+function matchesTheme(visible, theme) {
+  const prior = trendText(visible, { minChange: 0.06, structure: true });
+  if (theme === "底部反转") return prior === "下跌" && recentRebound(visible);
+  if (theme === "突破确认") {
+    const base = visible.slice(-21, -1);
+    const high = Math.max(...base.map((item) => item.h));
+    return visible[visible.length - 1].c >= high;
+  }
+  return true;
+}
+
+function moodOf(type) {
+  const map = {
+    追涨: "怕错过这一段",
+    没有止损: "觉得这次不会错",
+    止损位置不对: "随手写了一个位置",
+    冲动交易: "方向不清也想动手",
+    下跌中买入: "想抄在更低的位置",
+    卖早: "有一点利润就想走",
+    形态看错: "只看了相近的形状",
+    长期趋势看偏: "被最近几根带着走",
+    逆势动作: "想逆着当前结构做",
+    读图不完整: "还没看完位置和量能就下结论",
+    理由不足: "当时只有感觉，没有写下依据"
+  };
+  return map[type] || "当时没有把理由写清楚";
+}
+
+function fullyRevealed(drill) {
+  if (!drill?.revealed) return false;
+  if (drill.mode !== "decision" && drill.mode !== "real") return true;
+  return (drill.shownFuture || 0) >= drill.future.length;
+}
+
+function outcomeNotes(drill) {
+  const action = drill.decision.action;
+  const shown = drill.future.slice(0, drill.shownFuture || 0);
+  if (!shown.length) return ["后市还没揭晓。先一根一根看，不要提前解释涨跌。"];
+  if (action === "观望") {
+    const change = (((shown[shown.length - 1].c - drill.visible[drill.visible.length - 1].c) / drill.visible[drill.visible.length - 1].c) * 100).toFixed(1);
+    return [`已揭晓 ${shown.length} 根，这段收盘变动 ${change}%。观望题看的是当时不交易是否说得通，不看有没有错过涨跌。`];
+  }
+  const entry = drill.visible[drill.visible.length - 1].c;
+  const needStop = requiredStop(action);
+  const level = stopLevel(drill.visible, needStop);
+  const hit = shown.findIndex((bar) => (
+    action === "买入" ? level != null && bar.l < level : level != null && bar.h > level
+  ));
+  const change = (((shown[shown.length - 1].c - entry) / entry) * 100).toFixed(1);
+  const notes = [`已揭晓 ${shown.length} 根，相对决策时收盘变动 ${change}%。后市涨跌不改判这题对错。`];
+  if (needStop && drill.decision.stop !== needStop) {
+    notes.push(`你写的是“${drill.decision.stop}”。${action}要按“${needStop}”检查是否看错。`);
+  }
+  if (level == null) notes.push("当时没有写出和动作对应的失效位置，后市无法按结构检查。");
+  else if (hit >= 0) {
+    notes.push(`第 ${hit + 1} 根后市已经碰到${needStop} ${level.toFixed(2)}。`);
+    if (action === "买入" && hit === 0) notes.push("买入后的第一天不能卖出。这一根如果已经跌破，说明隔夜风险当时就要算进去。");
+  } else notes.push(`到目前为止，${needStop} ${level.toFixed(2)} 还没有被打到。`);
+  notes.push("要复盘的是揭晓前有没有把失效条件写清楚，不是事后看方向有没有走对。");
+  return notes;
+}
+
+function recentRebound(candles) {
+  if (!candles || candles.length < 2) return false;
+  const last = candles[candles.length - 1];
+  const prev = candles[candles.length - 2];
+  const range = Math.max(last.h - last.l, 0.0001);
+  const lowerShadow = Math.min(last.o, last.c) - last.l;
+  return last.c > prev.c || lowerShadow >= range * 0.45;
+}
+
+function recentWeakness(candles) {
+  if (!candles || candles.length < 2) return false;
+  const last = candles[candles.length - 1];
+  const prev = candles[candles.length - 2];
+  const range = Math.max(last.h - last.l, 0.0001);
+  const upperShadow = last.h - Math.max(last.o, last.c);
+  return last.c < prev.c || upperShadow >= range * 0.45;
+}
+
 function submitDecision() {
   const drill = state.drill;
   if (!drill || drill.revealed || (drill.mode !== "decision" && drill.mode !== "real")) return;
-  const { trend, action, stop } = drill.decision;
-  if (!trend || !action || !stop) {
-    drill.formError = "趋势、动作和失效位置都选完，再揭晓。";
+  const { trend, location, volume, action, size, stop, reason } = readDecisionForm();
+  if (!trend || !location || !volume || !action || !size || !stop) {
+    drill.formError = "趋势、位置、量能、动作、仓位和失效位置都选完，再提交。";
     render();
     return;
   }
-  const review = [];
-  if (trend !== drill.prior) review.push(`趋势看偏了：这段可见行情更接近${drill.prior}。`);
-  const bias = drill.mode === "real" ? realBias(drill.prior) : drill.lesson.bias;
-  if (!alignedAction(bias, action)) review.push(actionMistake(bias, action));
+  if (reason.length < 6) {
+    drill.formError = "先写下理由：为什么这样判断，错了怎么办。";
+    render();
+    return;
+  }
+  if (action === "观望" && size !== "不建仓") {
+    drill.formError = "选择观望时，仓位应选不建仓。";
+    render();
+    return;
+  }
+  if (action !== "观望" && size === "不建仓") {
+    drill.formError = "已经选择动手时，仓位不能选不建仓。";
+    render();
+    return;
+  }
+  const label = drill.mode === "real" ? drill.stock.code : drill.lesson.name;
+  const review = [`你的选择：${trend}，${location}，量能${volume}，${action}，${size}，${stop}。`];
+  if (trend !== drill.prior) {
+    const startClose = drill.visible[0].c;
+    const endClose = drill.visible[drill.visible.length - 1].c;
+    const change = (((endClose - startClose) / startClose) * 100).toFixed(1);
+    review.push(`趋势看偏了：这段可见行情更接近${drill.prior}。整段收盘变动 ${change}%，判断看的是揭晓前已经走完的这一段，不是虚线后面的涨跌。`);
+  }
+  const expectLocation = locationOf(drill.visible);
+  if (location !== expectLocation) {
+    review.push(`位置看偏了：收盘更接近${expectLocation}。`);
+    addMistake("读图不完整", `${label}的位置被判断成${location}`, "下一题先看最近一段的前低和前高，再决定靠近支撑还是压力。");
+  }
+  const expectVolume = drill.mode === "real" ? volumeOf(drill.visible) : "看不清";
+  if (volume !== expectVolume) {
+    review.push(`量能看偏了：最后一根更接近${expectVolume}。`);
+    addMistake("读图不完整", `${label}的量能被判断成${volume}`, "下一题先把最后一根成交量和前10根均量比一比。");
+  }
+  if (!alignedAction(drill, action, stop)) review.push(actionMistake(drill, action));
   const needStop = requiredStop(action);
   if (needStop && stop !== needStop) {
     review.push(stop === "没写止损"
       ? "动手前没有写失效位置。T+1 当天不能卖出，这条要先写下来。"
       : `失效位置和动作不一致。${action}时应先看“${needStop}”。`);
-    addMistake(stop === "没写止损" ? "没有止损" : "止损位置不对", `${drill.mode === "real" ? drill.stock.code : drill.lesson.name}出现时选择了${action}`, `下一笔${action}前，先写明${needStop}就承认看错。`);
+    addMistake(stop === "没写止损" ? "没有止损" : "止损位置不对", `${label}出现时选择了${action}`, `下一笔${action}前，先写明${needStop}就承认看错。`);
   }
   drill.review = review;
   drill.formError = "";
   drill.revealed = true;
+  drill.shownFuture = 0;
+  drill.passed = review.length === 1;
+  if (drill.passed) state.ruleBreaks = 0;
+  else state.ruleBreaks += 1;
   const bucket = drill.mode === "real" ? state.score.real : state.score.decision;
   bucket.asked += 1;
-  if (review.length === 0) bucket.correct += 1;
+  if (drill.passed) bucket.correct += 1;
   saveScore();
   render();
 }
 
-function realBias(trend) {
-  if (trend === "上涨") return "up";
-  if (trend === "下跌") return "down";
-  return "flat";
+function advanceReplay(all = false) {
+  const drill = state.drill;
+  if (!drill?.revealed || fullyRevealed(drill)) return;
+  drill.shownFuture = all ? drill.future.length : Math.min(drill.future.length, (drill.shownFuture || 0) + 1);
+  render();
 }
 
-function alignedAction(bias, action) {
-  if (bias === "up") return action === "买入" || action === "观望";
-  if (bias === "down") return action === "卖出或减仓" || action === "观望";
-  return action === "观望";
+function alignedAction(drill, action, stop) {
+  if (action === "观望") return true;
+  if (drill.mode !== "real") {
+    const bias = drill.lesson.bias;
+    if (bias === "up") return action === "买入";
+    if (bias === "down") return action === "卖出或减仓";
+    if (action === "买入") return stop === "跌破最近低点";
+    if (action === "卖出或减仓") return stop === "升破最近高点";
+    return false;
+  }
+  if (drill.prior === "上涨") {
+    return action === "买入" || (action === "卖出或减仓" && recentWeakness(drill.visible));
+  }
+  if (drill.prior === "下跌") {
+    return action === "卖出或减仓" || (action === "买入" && recentRebound(drill.visible));
+  }
+  return action === "买入" || action === "卖出或减仓";
 }
 
-function actionMistake(bias, action) {
-  if (bias === "down" && action === "买入") {
-    addMistake("追涨", "上涨末端或冲高回落时买入", "下一次遇到连续上攻，先等它是否跌回前高。");
-    return "这个位置买入，更像追在冲高之后。";
+function actionMistake(drill, action) {
+  const label = drill.mode === "real" ? drill.stock.code : drill.lesson.name;
+  if (drill.mode !== "real" && drill.lesson.bias === "down" && action === "买入") {
+    addMistake("追涨", `${label}出现时选择了买入`, "下一次遇到连续上攻后的转弱形态，先等它是否跌回前高。");
+    return `你选择了买入。这个位置更像追在冲高之后，宜观望或等转弱确认后再考虑卖出或减仓。`;
   }
-  if (bias === "flat" && action === "买入") {
-    addMistake("冲动交易", "方向不清时仍买入", "震荡里默认观望，除非失效位置和目标都写得清。");
-    return "方向不清时买入，属于冲动单。";
+  if (drill.mode !== "real" && drill.lesson.bias === "up" && action === "卖出或减仓") {
+    addMistake("卖早", `${label}出现时选择了卖出或减仓`, "先看随后K线有没有跌破这根K线低点，再决定是否离场。");
+    return "你选择了卖出或减仓。下跌后的转强结构里卖出，可能卖得过早。";
   }
-  if (bias === "up" && action === "卖出或减仓") {
-    addMistake("卖早", "下跌后的转强结构里卖出", "先看随后K线有没有跌破这根K线低点，再决定是否离场。");
-    return "下跌后的转强结构里卖出，可能卖得过早。";
+  if (drill.prior === "震荡" && action === "买入") {
+    addMistake("冲动交易", "方向不清时买入且失效位置不完整", "震荡里可以观望；若买入，先写明跌破最近低点就承认看错。");
+    return "你选择了买入。方向不清时，买入前要先写明跌破最近低点。";
   }
-  addMistake("逆势动作", `这段行情里选择了${action}`, "动作要和形态出现前的趋势位置对得上。");
-  return "这个动作和形态出现的位置对不上。";
+  if (drill.prior === "下跌" && action === "买入") {
+    addMistake("下跌中买入", `${label}的可见段仍接近下跌时买入`, "下跌里买入要看到收回，并写明跌破最近低点就承认看错。");
+    return "你选择了买入。这段可见行情仍接近下跌，最后几根还没有收回，先观望或等止跌结构更清楚。";
+  }
+  if (drill.prior === "上涨" && action === "卖出或减仓") {
+    addMistake("卖早", `${label}的可见段仍接近上涨时卖出`, "上涨里减仓要看到转弱，并写明升破最近高点就承认看错。");
+    return "你选择了卖出或减仓。这段可见行情仍接近上涨，还没看到转弱。";
+  }
+  addMistake("逆势动作", `${label}出现时选择了${action}`, "动作要和形态出现前的趋势位置对得上。");
+  return `你选择了${action}。这个动作和形态出现的位置对不上。`;
+}
+
+function clearHistory() {
+  state.score = {
+    pattern: { asked: 0, correct: 0 },
+    decision: { asked: 0, correct: 0 },
+    long: { asked: 0, correct: 0 },
+    real: { asked: 0, correct: 0 }
+  };
+  state.mistakes = [];
+  state.ruleBreaks = 0;
+  saveScore();
+  saveMistakes();
+  render();
 }
 
 function addMistake(type, trigger, next) {
   state.mistakes.unshift({
     type,
     trigger,
+    mood: moodOf(type),
     next,
     time: new Date().toLocaleString("zh-CN", { hour12: false })
   });
@@ -273,7 +485,7 @@ function scoreboard() {
   const decision = state.score.decision;
   const long = state.score.long;
   const real = state.score.real;
-  return `<div class="scoreboard">认形态 <strong>${pattern.correct}/${pattern.asked}</strong>，通过率 <strong>${rateOf(pattern)}%</strong>。决策 <strong>${decision.correct}/${decision.asked}</strong>，通过率 <strong>${rateOf(decision)}%</strong>。真实日K <strong>${real.correct}/${real.asked}</strong>，通过率 <strong>${rateOf(real)}%</strong>。长期走势 <strong>${long.correct}/${long.asked}</strong>，通过率 <strong>${rateOf(long)}%</strong>。</div>`;
+  return `<div class="scoreboard"><span>认形态 <strong>${pattern.correct}/${pattern.asked}</strong>，通过率 <strong>${rateOf(pattern)}%</strong>。决策 <strong>${decision.correct}/${decision.asked}</strong>，通过率 <strong>${rateOf(decision)}%</strong>。真实日K <strong>${real.correct}/${real.asked}</strong>，通过率 <strong>${rateOf(real)}%</strong>。长期走势 <strong>${long.correct}/${long.asked}</strong>，通过率 <strong>${rateOf(long)}%</strong>。</span><button class="btn" data-clear-history="1">清空练习记录</button></div>`;
 }
 
 function escapeHtml(text) {
@@ -324,23 +536,26 @@ function renderGuides() {
 
 function renderMistakes() {
   if (!state.mistakes.length) {
-    return `<section class="drill"><h2>错题本</h2><p>还没有记录。双盲练习里看错形态、追涨、没写止损，以及长期走势看偏，都会记到这里，用来决定下一轮练什么。</p></section>`;
+    return `<section class="drill"><h2>错题本</h2><p>还没有记录。双盲练习里看错形态、追涨、没写止损，以及长期走势看偏，都会记到这里，用来决定下一轮练什么。</p><div class="actions"><button class="btn" data-clear-history="1">清空练习记录</button></div></section>`;
   }
   const counts = {};
   state.mistakes.forEach((item) => {
     counts[item.type] = (counts[item.type] || 0) + 1;
   });
-  const summary = Object.entries(counts)
-    .sort((a, b) => b[1] - a[1])
-    .map(([type, count]) => `<span class="pill">${type} ${count}</span>`)
-    .join("");
+  const ranked = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  const summary = ranked.map(([type, count]) => `<span class="pill">${type} ${count}</span>`).join("");
+  const top = ranked[0];
+  const nextTheme = top?.[0] === "没有止损" || top?.[0] === "止损位置不对" ? "止损纪律" : top?.[0] === "下跌中买入" ? "底部反转" : "综合";
   return `
-    <div class="scoreboard meta">${summary}</div>
+    <div class="scoreboard meta">${summary}<button class="btn" data-clear-history="1">清空练习记录</button></div>
+    <p class="note">出现最多的是“${top[0]}”，共 ${top[1]} 次。下一轮可以先练${nextTheme}，只改这一条。</p>
+    <div class="actions"><button class="btn primary" data-start-real="${nextTheme}">按这个重点开始真实日K</button></div>
     <div class="mistake-list">
       ${state.mistakes.map((item) => `
         <article class="mistake">
           <h3>${item.type}</h3>
           <p>触发：${item.trigger}</p>
+          <p>当时容易出现的想法：${item.mood || moodOf(item.type)}</p>
           <p>下次：${item.next}</p>
           <p class="note">${item.time}</p>
         </article>
@@ -356,12 +571,18 @@ function renderDrill() {
       ${scoreboard()}
       <section class="drill">
         <h2>双盲练习</h2>
-        <p>标的和还没走出的K线都会藏起来。可以只认形态，也可以按实盘顺序做决策：先看形态出现前的趋势，再写动作和失效位置，最后才揭晓。揭晓后的走势是示意，不一定顺着形态方向。真实日K双盲会从近十年A股库抽一段真实行情。</p>
+        <p>一场训练分四步：先按趋势、位置、量能读图，再写下动作、仓位、失效位置和理由，然后一根一根揭晓后市，最后复盘过程。名称和日期在后市看完前都藏着。后市涨跌不直接算对错。</p>
+        ${state.ruleBreaks >= 2 ? `<p class="form-error">已经连续 ${state.ruleBreaks} 笔过程不完整。先停一轮，去错题本看重复出现的那一条。</p>` : ""}
         <div class="actions">
-          <button class="btn primary" data-start="decision">开始决策训练</button>
+          <button class="btn primary" data-start-real="综合">真实日K双盲</button>
+          <button class="btn" data-start-real="底部反转">底部反转</button>
+          <button class="btn" data-start-real="突破确认">突破确认</button>
+          <button class="btn" data-start-real="止损纪律">止损纪律</button>
+        </div>
+        <div class="actions">
+          <button class="btn" data-start="decision">示意决策训练</button>
           <button class="btn" data-start="mixed">只认形态</button>
           <button class="btn" data-start="combo">只练组合</button>
-          <button class="btn" data-start-real="1">真实日K双盲</button>
         </div>
         ${state.library.error ? `<p class="form-error">${escapeHtml(state.library.error)}</p>` : ""}
       </section>
@@ -386,24 +607,32 @@ function renderDrill() {
     <div class="drill-grid">
       <section class="drill">
         <div class="hidden-meta">
-          <span>标的：${drill.revealed && drill.mode === "real" ? `${drill.stock.code} ${escapeHtml(drill.stock.name)}` : "已隐藏"}</span>
-          <span>日期：${drill.revealed && drill.mode === "real" ? `${drill.visible[0].date} 至 ${drill.future.at(-1).date}` : "已隐藏"}</span>
+          <span>标的：${fullyRevealed(drill) && drill.mode === "real" ? `${drill.stock.code} ${escapeHtml(drill.stock.name)}` : "已隐藏"}</span>
+          <span>日期：${fullyRevealed(drill) && drill.mode === "real" ? `${drill.visible[0].date} 至 ${drill.future.at(-1).date}` : "已隐藏"}</span>
           <span>周期：${drill.mode === "real" ? "真实日K" : "日K示意"}</span>
+          ${drill.theme ? `<span>主题：${drill.theme}</span>` : ""}
         </div>
+        ${drill.themeNote ? `<p class="note">${drill.themeNote}</p>` : ""}
         <h2>${drill.mode === "decision" || drill.mode === "real" ? "只根据已走出的K线做决定" : "这组K线最接近哪种形态？"}</h2>
         <div class="chart-wrap tall"><canvas id="drill-chart"></canvas></div>
-        ${drill.revealed
+        ${fullyRevealed(drill)
           ? drill.mode === "real"
             ? `<p>揭晓：${drill.stock.code} ${escapeHtml(drill.stock.name)}。可见段从 ${drill.visible[0].date} 到 ${drill.visible.at(-1).date}，这段更接近${drill.prior}。</p>
                <p class="note">虚线右侧是随后 ${drill.future.length} 个交易日的真实走势，收盘变动 ${drill.futureChange}%。先复盘当时的判断，再看后面有没有延续。</p>`
-            : `<p>${drill.lesson.summary}</p><p class="note">${drill.lesson.context}</p><p class="note">${drill.failed ? "这段示意后市没有顺着形态的常见方向走，形态失败也要算进复盘。" : "这段示意后市顺着形态的常见方向走，仍不代表实盘一定如此。"}</p>`
-          : `<p class="note">揭晓前不要猜名称。先看这段是涨是跌，再看最后几根有没有收回关键价位。可用键盘 1 到 4 作答，揭晓后按 N 进入下一题。</p>`}
+            : `<p>${drill.lesson.summary}</p><p class="note">${drill.lesson.context}</p>${drill.mode === "decision" ? `<p class="note">${drill.failed ? "这段示意后市没有顺着形态的常见方向走，形态失败也要算进复盘。" : "这段示意后市顺着形态的常见方向走，仍不代表实盘一定如此。"}</p>` : `<p>本题形态：${answer}。</p>`}`
+          : drill.revealed
+            ? `<p class="note">后市正在逐根揭晓，已显示 ${drill.shownFuture || 0} / ${drill.future.length} 根。名称和日期仍隐藏。</p>`
+            : `<p class="note">${drill.mode === "decision" || drill.mode === "real" ? "揭晓前不要猜名称。按趋势、位置、量能、K线的顺序看。提交后按 N 或“下一根”逐根揭晓。" : "先看它出现在上涨还是下跌里，再比较实体和影线。可用键盘 1 到 4 作答。"}</p>`}
       </section>
       <section class="drill">
         <h2>${drill.mode === "decision" || drill.mode === "real" ? "决策" : "作答"}</h2>
         ${decisionBlock}
         <div class="actions">
-          <button class="btn primary" data-next="1" ${drill.revealed ? "" : "disabled"}>下一题</button>
+          ${drill.revealed && (drill.mode === "decision" || drill.mode === "real") && !fullyRevealed(drill) ? `
+            <button class="btn primary" data-replay="1">下一根</button>
+            <button class="btn" data-replay-all="1">看完后市</button>
+          ` : ""}
+          <button class="btn primary" data-next="1" ${fullyRevealed(drill) ? "" : "disabled"}>下一题</button>
           <button class="btn" data-reset-drill="1">返回练习首页</button>
         </div>
       </section>
@@ -421,9 +650,19 @@ function renderDecision(drill) {
   if (!drill.revealed) {
     return `
       <form class="fields" id="decision-form">
-        <label>形态出现前，这段行情更接近
+        <label>这段行情更接近
           <select name="trend">
             ${optionList(["上涨", "下跌", "震荡"], drill.decision.trend)}
+          </select>
+        </label>
+        <label>收盘位置
+          <select name="location">
+            ${optionList(["靠近支撑", "靠近压力", "中间位置"], drill.decision.location)}
+          </select>
+        </label>
+        <label>最后一根量能
+          <select name="volume">
+            ${optionList(["放大", "缩小", "平稳", "看不清"], drill.decision.volume)}
           </select>
         </label>
         <label>动作
@@ -431,21 +670,33 @@ function renderDecision(drill) {
             ${optionList(["观望", "买入", "卖出或减仓"], drill.decision.action)}
           </select>
         </label>
+        <label>仓位
+          <select name="size">
+            ${optionList(["不建仓", "轻仓", "半仓"], drill.decision.size)}
+          </select>
+        </label>
         <label>失效位置
           <select name="stop">
             ${optionList(["跌破最近低点", "升破最近高点", "没写止损"], drill.decision.stop)}
           </select>
         </label>
+        <label>理由
+          <textarea name="reason" rows="3" placeholder="为什么这样判断，错了怎么办">${escapeHtml(drill.decision.reason)}</textarea>
+        </label>
         ${drill.formError ? `<p class="form-error">${drill.formError}</p>` : ""}
-        <button class="btn primary" type="submit">揭晓并复盘</button>
+        <button class="btn primary" type="submit">提交并开始揭晓</button>
       </form>
     `;
   }
-  const notes = drill.review.length ? drill.review.map((item) => `<li>${item}</li>`).join("") : "<li>趋势、动作和失效位置都说得通。观望也算通过，只要没有逆着位置动手。</li>";
-  if (drill.mode === "real") {
-    return `<p>揭晓后对照：可见段更接近${drill.prior}。</p><ul>${notes}</ul>`;
-  }
-  return `<p>揭晓形态：${drill.lesson.name}。形态出现前：${drill.prior}。</p><ul>${notes}</ul>`;
+  const notes = drill.review.map((item) => `<li>${item}</li>`).join("") + (drill.passed ? "<li>读图、动作、仓位和失效位置都说得通。</li>" : "<li>这题按揭晓前的判断计分。后面涨跌走对了，也不能补上当时看偏的趋势、位置或失效位置。</li>");
+  const replay = outcomeNotes(drill).map((item) => `<li>${item}</li>`).join("");
+  const pause = state.ruleBreaks >= 2 ? "<li>连续两笔过程不完整。先停一轮，回看错题本里重复出现的那一条。</li>" : "";
+  const head = fullyRevealed(drill)
+    ? drill.mode === "real"
+      ? `<p>揭晓后对照：可见段更接近${drill.prior}，位置更接近${locationOf(drill.visible)}，量能更接近${volumeOf(drill.visible)}。</p>`
+      : `<p>揭晓形态：${drill.lesson.name}。形态出现前：${drill.prior}。</p>`
+    : `<p>决策已记下。后市还在逐根揭晓，先看失效位置有没有被打到。</p>`;
+  return `<div class="report">${head}<h3>过程复盘</h3><ul>${notes}${pause}</ul><h3>后市对照</h3><ul>${replay}</ul><p class="note">当时理由：${escapeHtml(drill.decision.reason)}</p></div>`;
 }
 
 function marketName(market) {
@@ -613,8 +864,10 @@ async function openStock(code) {
   render();
 }
 
-async function startRealDrill() {
+async function startRealDrill(theme = state.drillTheme || "综合") {
+  state.drillTheme = theme || "综合";
   state.library.error = "";
+  state.tab = "drill";
   await refreshLibrary();
   const pool = (state.library.universe.stocks || []).filter((item) => item.bars >= 80);
   if (!pool.length) {
@@ -622,7 +875,8 @@ async function startRealDrill() {
     render();
     return;
   }
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+  let fallback = null;
+  for (let attempt = 0; attempt < 36; attempt += 1) {
     const pick = pool[Math.floor(Math.random() * pool.length)];
     try {
       const stock = await loadStock(pick.code);
@@ -634,26 +888,38 @@ async function startRealDrill() {
       const start = Math.floor(Math.random() * (maxStart + 1));
       const visible = candles.slice(start, start + visibleLen);
       const future = candles.slice(start + visibleLen, start + visibleLen + futureLen);
-      const futureChange = (((future.at(-1).c - visible.at(-1).c) / visible.at(-1).c) * 100).toFixed(1);
-      state.drill = {
-        mode: "real",
-        stock,
-        prior: trendText(visible),
-        visible,
-        future,
-        futureChange,
-        decision: { trend: "", action: "", stop: "" },
-        formError: "",
-        review: [],
-        revealed: false
-      };
-      render();
-      return;
+      const sample = { stock, visible, future };
+      if (!fallback) fallback = sample;
+      if (!matchesTheme(visible, state.drillTheme)) continue;
+      fallback = sample;
+      break;
     } catch {
       continue;
     }
   }
-  state.library.error = "暂时抽不出一段完整的真实日K，请稍后再试。";
+  if (!fallback) {
+    state.library.error = "暂时抽不出一段完整的真实日K，请稍后再试。";
+    render();
+    return;
+  }
+  const { stock, visible, future } = fallback;
+  const futureChange = (((future.at(-1).c - visible.at(-1).c) / visible.at(-1).c) * 100).toFixed(1);
+  state.drill = {
+    mode: "real",
+    theme: state.drillTheme,
+    themeNote: matchesTheme(visible, state.drillTheme) ? "" : "这一题没有抽到对应结构，先按综合题练。",
+    stock,
+    prior: trendText(visible, { minChange: 0.06, structure: true }),
+    visible,
+    future,
+    futureChange,
+    decision: emptyDecision(),
+    formError: "",
+    review: [],
+    revealed: false,
+    shownFuture: 0,
+    passed: false
+  };
   render();
 }
 
@@ -738,15 +1004,16 @@ function drawVisibleCharts() {
   if (lessonCanvas) drawChart(lessonCanvas, displayCandles(currentLesson()), { caption: "前面几根用来交代位置，最后对照形态本身" });
   const drillCanvas = document.querySelector("#drill-chart");
   if (drillCanvas && state.drill) {
-    const revealed = state.drill.revealed;
-    const candles = revealed ? [...state.drill.visible, ...state.drill.future] : state.drill.visible;
+    const decisionMode = state.drill.mode === "decision" || state.drill.mode === "real";
+    const shown = decisionMode ? (state.drill.shownFuture || 0) : (state.drill.revealed ? state.drill.future.length : 0);
+    const candles = shown ? [...state.drill.visible, ...state.drill.future.slice(0, shown)] : state.drill.visible;
     drawChart(drillCanvas, candles, {
-      caption: revealed
-        ? state.drill.mode === "real" ? "虚线右侧是揭晓后的真实后市" : "虚线右侧是揭晓后的示意后市"
+      caption: shown
+        ? state.drill.mode === "real" ? "虚线右侧是正在揭晓的真实后市" : "虚线右侧是正在揭晓的示意后市"
         : "标的、日期和后市已隐藏",
-      revealFrom: revealed ? state.drill.visible.length : null,
+      revealFrom: shown ? state.drill.visible.length : null,
       volume: state.drill.mode === "real",
-      showDates: revealed && state.drill.mode === "real"
+      showDates: fullyRevealed(state.drill) && state.drill.mode === "real"
     });
   }
   const libraryCanvas = document.querySelector("#library-chart");
@@ -785,7 +1052,7 @@ function render() {
     <header class="top">
       <div class="brand">
         <h1>K线训练</h1>
-        <p>先认单根和组合，再用双盲做决策：藏起标的和后市，写下动作与失效位置后再揭晓。红涨绿跌。</p>
+        <p>先认单根和组合，再用双盲做决策：藏起标的和后市，按顺序读图并写下理由后再揭晓。红涨绿跌。</p>
       </div>
       <nav class="tabs">
         <button class="tab ${state.tab === "single" ? "active" : ""}" data-tab="single">单根K线</button>
@@ -842,8 +1109,17 @@ app.addEventListener("click", (event) => {
     render();
     return;
   }
-  if (event.target.closest("[data-start-real]")) {
-    startRealDrill();
+  const realStart = event.target.closest("[data-start-real]");
+  if (realStart) {
+    startRealDrill(realStart.dataset.startReal || "综合");
+    return;
+  }
+  if (event.target.closest("[data-replay]")) {
+    advanceReplay(false);
+    return;
+  }
+  if (event.target.closest("[data-replay-all]")) {
+    advanceReplay(true);
     return;
   }
   if (event.target.closest("[data-start-long]")) {
@@ -883,14 +1159,18 @@ app.addEventListener("click", (event) => {
     return;
   }
   if (event.target.closest("[data-next]")) {
-    if (!state.drill?.revealed) return;
-    if (state.drill.mode === "real") startRealDrill();
+    if (!fullyRevealed(state.drill)) return;
+    if (state.drill.mode === "real") startRealDrill(state.drill.theme || "综合");
     else startDrill(state.drill.mode || "decision");
     return;
   }
   if (event.target.closest("[data-reset-drill]")) {
     state.drill = null;
     render();
+    return;
+  }
+  if (event.target.closest("[data-clear-history]")) {
+    clearHistory();
   }
 });
 
@@ -901,6 +1181,10 @@ app.addEventListener("change", (event) => {
 });
 
 app.addEventListener("input", (event) => {
+  if (event.target.name === "reason" && state.drill) {
+    state.drill.decision.reason = event.target.value;
+    return;
+  }
   if (event.target.id !== "library-search") return;
   state.library.query = event.target.value;
   state.library.page = 0;
@@ -930,7 +1214,12 @@ window.addEventListener("keydown", (event) => {
     if (map[key]) answerLong(map[key]);
   }
   if ((key === "n" || key === "enter") && state.tab === "drill" && state.drill?.revealed) {
-    if (state.drill.mode === "real") startRealDrill();
+    if ((state.drill.mode === "decision" || state.drill.mode === "real") && !fullyRevealed(state.drill)) {
+      advanceReplay(false);
+      return;
+    }
+    if (!fullyRevealed(state.drill)) return;
+    if (state.drill.mode === "real") startRealDrill(state.drill.theme || "综合");
     else startDrill(state.drill.mode || "decision");
   }
   if ((key === "n" || key === "enter") && state.tab === "long" && state.longDrill?.revealed) {
