@@ -1,0 +1,9 @@
+node_modules
+dist
+.DS_Store
+__pycache__/
+*.pyc
+public/data/klines
+public/data/universe.json
+public/data/status.json
+public/data/failed.json

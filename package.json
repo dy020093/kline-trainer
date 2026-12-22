@@ -1,0 +1,16 @@
+{
+  "name": "kline-trainer",
+  "private": true,
+  "version": "0.1.0",
+  "description": "K线学习与双盲练习",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 5173",
+    "download": "python scripts/download_ashares.py"
+  },
+  "devDependencies": {
+    "vite": "^6.3.5"
+  }
+}
