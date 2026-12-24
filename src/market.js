@@ -59,10 +59,50 @@ export function classifyTrend(candles, options = {}) {
   if (change > minChange && higherHigh && higherLow) return "上升";
   if (change < -minChange && lowerLow && lowerHigh) return "下降";
   if (options.structure) {
+    if (change > minChange) return "上升";
+    if (change < -minChange) return "下降";
     if (change > minChange * 0.5 && higherHigh && secondLow > firstLow) return "上升";
     if (change < -minChange * 0.5 && lowerLow && secondHigh < firstHigh) return "下降";
   }
   return "震荡";
+}
+
+function average(values) {
+  if (!values.length) return 0;
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+function volumeBand(ratio) {
+  if (ratio == null || !Number.isFinite(ratio)) return "看不清";
+  if (ratio >= 1.25) return "放大";
+  if (ratio <= 0.8) return "缩小";
+  return "平稳";
+}
+
+export function volumeReadings(candles) {
+  const vols = candles.map((item) => item.v || 0);
+  if (vols.length < 6 || vols.every((value) => !value)) {
+    return { label: "看不清", lastRatio: null, recentRatio: null };
+  }
+  const lastBase = average(vols.slice(-11, -1));
+  const recentBase = average(vols.slice(-13, -3));
+  const lastRatio = lastBase ? vols[vols.length - 1] / lastBase : null;
+  const recentRatio = recentBase ? average(vols.slice(-3)) / recentBase : null;
+  const lastBand = volumeBand(lastRatio);
+  const recentBand = volumeBand(recentRatio);
+  const directional = [lastBand, recentBand].filter((item) => item === "放大" || item === "缩小");
+  let label = "平稳";
+  if (directional.includes("放大") && !directional.includes("缩小")) label = "放大";
+  else if (directional.includes("缩小") && !directional.includes("放大")) label = "缩小";
+  else if (directional.includes("放大") && directional.includes("缩小")) label = lastBand;
+  else if (lastBand === "看不清" && recentBand === "看不清") label = "看不清";
+  return { label, lastRatio, recentRatio };
+}
+
+export function volumeAccepted(choice, candles) {
+  const reading = volumeReadings(candles);
+  if (choice === "看不清") return reading.label === "看不清";
+  return [volumeBand(reading.lastRatio), volumeBand(reading.recentRatio)].includes(choice);
 }
 
 export function trendText(candles, options) {
@@ -95,5 +135,11 @@ export async function loadUniverse() {
 export async function loadStock(code) {
   const response = await fetch(`/data/klines/${code}.json`, { cache: "no-store" });
   if (!response.ok) throw new Error("missing");
+  return response.json();
+}
+
+export async function loadCases() {
+  const response = await fetch("/data/cases.json", { cache: "no-store" });
+  if (!response.ok) return { cases: [], markets: [], patterns: [], count: 0 };
   return response.json();
 }

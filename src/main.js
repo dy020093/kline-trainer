@@ -1,7 +1,7 @@
 import { comboLessons, singleLessons, allLessons, similarGroups } from "./lessons.js";
 import { guides } from "./guides.js";
 import { drawChart, displayCandles, scalePattern } from "./chart.js";
-import { barsToCandles, classifyTrend, loadStatus, loadStock, loadUniverse, normalizeQuery, toWeekly, trendText } from "./market.js";
+import { barsToCandles, classifyTrend, loadCases, loadStatus, loadStock, loadUniverse, normalizeQuery, toWeekly, trendText, volumeAccepted, volumeReadings } from "./market.js";
 
 const HISTORY_VERSION = "cleared-2026-12-22";
 if (localStorage.getItem("kline-trainer-history-version") !== HISTORY_VERSION) {
@@ -28,6 +28,17 @@ const state = {
     range: "1y",
     error: "",
     loading: false
+  },
+  cases: {
+    data: { cases: [], markets: [], patterns: [], count: 0 },
+    market: "全部",
+    pattern: "全部",
+    query: "",
+    id: "",
+    page: 0,
+    hideFuture: true,
+    loading: false,
+    error: ""
   },
   score: loadScore(),
   mistakes: loadJson("kline-trainer-mistakes", [])
@@ -238,14 +249,20 @@ function locationOf(candles) {
 }
 
 function volumeOf(candles) {
-  const last = candles[candles.length - 1];
-  if (!last?.v) return "看不清";
-  const prev = candles.slice(-11, -1);
-  const avg = prev.reduce((sum, item) => sum + (item.v || 0), 0) / Math.max(prev.length, 1);
-  if (!avg) return "看不清";
-  if (last.v >= avg * 1.3) return "放大";
-  if (last.v <= avg * 0.7) return "缩小";
-  return "平稳";
+  return volumeReadings(candles).label;
+}
+
+function volumeSentence(candles) {
+  const reading = volumeReadings(candles);
+  if (reading.lastRatio == null) return "这段没有可对照的成交量";
+  const last = reading.lastRatio.toFixed(2);
+  const recent = reading.recentRatio == null ? "看不清" : `${reading.recentRatio.toFixed(2)} 倍`;
+  return `最后一根是前10根的 ${last} 倍，最近3根是再往前一段的 ${recent}`;
+}
+
+function visibleChangeText(candles) {
+  const change = ((candles[candles.length - 1].c - candles[0].c) / candles[0].c) * 100;
+  return `${change > 0 ? "+" : ""}${change.toFixed(1)}%`;
 }
 
 function stopLevel(visible, stop) {
@@ -362,20 +379,18 @@ function submitDecision() {
   const label = drill.mode === "real" ? drill.stock.code : drill.lesson.name;
   const review = [`你的选择：${trend}，${location}，量能${volume}，${action}，${size}，${stop}。`];
   if (trend !== drill.prior) {
-    const startClose = drill.visible[0].c;
-    const endClose = drill.visible[drill.visible.length - 1].c;
-    const change = (((endClose - startClose) / startClose) * 100).toFixed(1);
-    review.push(`趋势看偏了：这段可见行情更接近${drill.prior}。整段收盘变动 ${change}%，判断看的是揭晓前已经走完的这一段，不是虚线后面的涨跌。`);
+    review.push(`趋势和可见段对不上：起点到这段最后收盘变动 ${visibleChangeText(drill.visible)}，更接近${drill.prior}。看的是揭晓前已经走完的这一段，不是虚线后面的涨跌。`);
   }
   const expectLocation = locationOf(drill.visible);
   if (location !== expectLocation) {
-    review.push(`位置看偏了：收盘更接近${expectLocation}。`);
+    review.push(`位置和可见段对不上：收盘更接近${expectLocation}。`);
     addMistake("读图不完整", `${label}的位置被判断成${location}`, "下一题先看最近一段的前低和前高，再决定靠近支撑还是压力。");
   }
   const expectVolume = drill.mode === "real" ? volumeOf(drill.visible) : "看不清";
-  if (volume !== expectVolume) {
-    review.push(`量能看偏了：最后一根更接近${expectVolume}。`);
-    addMistake("读图不完整", `${label}的量能被判断成${volume}`, "下一题先把最后一根成交量和前10根均量比一比。");
+  const volumeOk = drill.mode === "real" ? volumeAccepted(volume, drill.visible) : volume === "看不清";
+  if (!volumeOk) {
+    review.push(`量能和可见段对不上：${volumeSentence(drill.visible)}。按最后一根和最近3根一起看，更接近${expectVolume}。`);
+    addMistake("读图不完整", `${label}的量能被判断成${volume}`, "下一题同时看最后一根和最近3根，再和前面的成交量比。");
   }
   if (!alignedAction(drill, action, stop)) review.push(actionMistake(drill, action));
   const needStop = requiredStop(action);
@@ -660,7 +675,7 @@ function renderDecision(drill) {
             ${optionList(["靠近支撑", "靠近压力", "中间位置"], drill.decision.location)}
           </select>
         </label>
-        <label>最后一根量能
+        <label>近期量能
           <select name="volume">
             ${optionList(["放大", "缩小", "平稳", "看不清"], drill.decision.volume)}
           </select>
@@ -688,12 +703,12 @@ function renderDecision(drill) {
       </form>
     `;
   }
-  const notes = drill.review.map((item) => `<li>${item}</li>`).join("") + (drill.passed ? "<li>读图、动作、仓位和失效位置都说得通。</li>" : "<li>这题按揭晓前的判断计分。后面涨跌走对了，也不能补上当时看偏的趋势、位置或失效位置。</li>");
+  const notes = drill.review.map((item) => `<li>${item}</li>`).join("") + (drill.passed ? "<li>读图、动作、仓位和失效位置都说得通。</li>" : "<li>计分只看揭晓前已经走完的这段，后市涨跌不改过程分。</li>");
   const replay = outcomeNotes(drill).map((item) => `<li>${item}</li>`).join("");
   const pause = state.ruleBreaks >= 2 ? "<li>连续两笔过程不完整。先停一轮，回看错题本里重复出现的那一条。</li>" : "";
   const head = fullyRevealed(drill)
     ? drill.mode === "real"
-      ? `<p>揭晓后对照：可见段更接近${drill.prior}，位置更接近${locationOf(drill.visible)}，量能更接近${volumeOf(drill.visible)}。</p>`
+      ? `<p>揭晓后对照：可见段收盘变动 ${visibleChangeText(drill.visible)}，更接近${drill.prior}。位置更接近${locationOf(drill.visible)}。${volumeSentence(drill.visible)}。</p>`
       : `<p>揭晓形态：${drill.lesson.name}。形态出现前：${drill.prior}。</p>`
     : `<p>决策已记下。后市还在逐根揭晓，先看失效位置有没有被打到。</p>`;
   return `<div class="report">${head}<h3>过程复盘</h3><ul>${notes}${pause}</ul><h3>后市对照</h3><ul>${replay}</ul><p class="note">当时理由：${escapeHtml(drill.decision.reason)}</p></div>`;
@@ -785,6 +800,106 @@ function renderLibrary() {
           ${state.library.error ? `<p class="form-error">${state.library.error}</p>` : ""}
         `}
         ${stock && candles.length === 0 ? `<p class="form-error">这只股票暂时没有可画的K线。</p>` : ""}
+      </section>
+    </div>
+  `;
+}
+
+function matchedCases() {
+  const data = state.cases.data || { cases: [] };
+  const query = normalizeQuery(state.cases.query);
+  return (data.cases || []).filter((item) => {
+    if (state.cases.market !== "全部" && item.market !== state.cases.market) return false;
+    if (state.cases.pattern !== "全部" && item.pattern !== state.cases.pattern) return false;
+    if (!query) return true;
+    return [item.code, item.name, item.pattern, item.market, item.date].some((value) => normalizeQuery(value).includes(query));
+  });
+}
+
+function currentCase() {
+  const list = matchedCases();
+  return list.find((item) => item.id === state.cases.id) || list[0] || null;
+}
+
+function pagedCases() {
+  const start = state.cases.page * 40;
+  return matchedCases().slice(start, start + 40);
+}
+
+function caseCandles(item, hideFuture) {
+  const candles = barsToCandles(item.bars || []);
+  if (!hideFuture) return candles;
+  return candles.slice(0, (item.patternIndex || 0) + 1);
+}
+
+async function refreshCases() {
+  state.cases.loading = true;
+  state.cases.error = "";
+  try {
+    state.cases.data = await loadCases();
+    if (!state.cases.data.count) state.cases.error = "案例库还没生成。先在项目目录运行 npm run cases。";
+  } catch {
+    state.cases.data = { cases: [], markets: [], patterns: [], count: 0 };
+    state.cases.error = "案例库读取失败。";
+  }
+  state.cases.loading = false;
+}
+
+function renderCases() {
+  const data = state.cases.data || { cases: [], markets: [], patterns: [], count: 0 };
+  const list = matchedCases();
+  const item = currentCase();
+  const hideFuture = state.cases.hideFuture;
+  const markets = ["全部", ...(data.markets || [])];
+  const patterns = ["全部", ...(data.patterns || [])];
+  return `
+    <div class="scoreboard library-meta">
+      真实案例 <strong>${data.count || 0}</strong> 条，覆盖 ${(data.markets || []).join("、") || "多个市场"}。
+      形态由规则从真实日K里扫出，随后涨跌只作对照，不构成投资建议。
+    </div>
+    <div class="layout">
+      <aside class="list">
+        <div class="filters">
+          <select id="case-market">
+            ${markets.map((name) => `<option value="${escapeHtml(name)}" ${name === state.cases.market ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}
+          </select>
+          <select id="case-pattern">
+            ${patterns.map((name) => `<option value="${escapeHtml(name)}" ${name === state.cases.pattern ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}
+          </select>
+        </div>
+        <input class="search" id="case-search" value="${escapeHtml(state.cases.query)}" placeholder="搜索市场、代码、名称或形态" />
+        <p class="note">当前 ${list.length} 条，第 ${state.cases.page + 1} 页</p>
+        ${pagedCases().map((entry, index) => `
+          <button data-case="${escapeHtml(entry.id)}" class="${item && entry.id === item.id ? "active" : ""}">${escapeHtml(entry.pattern)} · ${escapeHtml(entry.market)} · ${hideFuture ? `案例 ${state.cases.page * 40 + index + 1}` : `${escapeHtml(entry.code)} ${escapeHtml(entry.name)}`}</button>
+        `).join("") || `<p class="note">${state.cases.loading ? "正在读取案例…" : "没有符合条件的案例。"}</p>`}
+        <div class="actions">
+          <button class="btn" data-case-page="-1" ${state.cases.page <= 0 ? "disabled" : ""}>上一页</button>
+          <button class="btn" data-case-page="1" ${(state.cases.page + 1) * 40 >= list.length ? "disabled" : ""}>下一页</button>
+        </div>
+      </aside>
+      <section class="detail">
+        ${item ? `
+          <h2>${escapeHtml(item.pattern)}</h2>
+          <div class="meta">
+            <span class="pill">${escapeHtml(item.market)}</span>
+            <span class="pill">形态前走势 ${escapeHtml(item.prior)}</span>
+            <span class="pill">${hideFuture ? "名称和后市已隐藏" : `${escapeHtml(item.code)} ${escapeHtml(item.name)}`}</span>
+            <span class="pill">${hideFuture ? "日期已隐藏" : escapeHtml(item.date)}</span>
+            ${hideFuture || item.futureChange == null ? "" : `<span class="pill ${item.futureChange > 0 ? "up" : item.futureChange < 0 ? "down" : "flat"}">随后约8日 ${item.futureChange > 0 ? "+" : ""}${item.futureChange}%</span>`}
+          </div>
+          <div class="actions">
+            <button class="btn ${hideFuture ? "primary" : ""}" data-case-hide="1">先藏后市</button>
+            <button class="btn ${hideFuture ? "" : "primary"}" data-case-hide="0">揭晓名称和后市</button>
+          </div>
+          <div class="chart-wrap tall"><canvas id="case-chart"></canvas></div>
+          <p>先看形态出现前是上涨、下跌还是震荡，再看这根或这组K线的实体和影线。名称、日期和随后走势可以先藏起来，自己判断后再揭晓。</p>
+          <p class="note">这是扫描到的真实历史片段。形态说明多空力量，不保证随后涨跌。只用于训练，不构成投资建议。</p>
+        ` : `
+          <h2>案例库</h2>
+          <p>这里收录从真实日K里扫出的形态案例，覆盖A股和其他市场。可按市场和形态筛选。</p>
+          ${state.cases.loading ? `<p class="note">正在读取案例…</p>` : ""}
+          ${state.cases.error ? `<p class="form-error">${state.cases.error}</p>` : ""}
+        `}
       </section>
     </div>
   `;
@@ -1023,6 +1138,20 @@ function drawVisibleCharts() {
     const last = candles.at(-1)?.date || "";
     drawChart(libraryCanvas, candles, { caption: `${first} 至 ${last}，前复权日K`, volume: true, showDates: true });
   }
+  const caseCanvas = document.querySelector("#case-chart");
+  if (caseCanvas) {
+    const item = currentCase();
+    if (item) {
+      const hideFuture = state.cases.hideFuture;
+      const candles = caseCandles(item, hideFuture);
+      drawChart(caseCanvas, candles, {
+        caption: hideFuture ? "名称、日期和后市已隐藏" : `${item.bars[0][0]} 至 ${item.bars.at(-1)[0]}，真实日K`,
+        revealFrom: hideFuture ? null : (item.patternIndex || 0) + 1,
+        volume: candles.some((candle) => candle.v),
+        showDates: !hideFuture
+      });
+    }
+  }
   const longCanvas = document.querySelector("#long-chart");
   if (longCanvas && state.longDrill) {
     const revealed = state.longDrill.revealed;
@@ -1047,7 +1176,9 @@ function render() {
           ? renderLibrary()
           : state.tab === "long"
             ? renderLong()
-            : renderLearn();
+            : state.tab === "cases"
+              ? renderCases()
+              : renderLearn();
   app.innerHTML = `
     <header class="top">
       <div class="brand">
@@ -1060,12 +1191,13 @@ function render() {
         <button class="tab ${state.tab === "method" ? "active" : ""}" data-tab="method">训练方法</button>
         <button class="tab ${state.tab === "drill" ? "active" : ""}" data-tab="drill">双盲练习</button>
         <button class="tab ${state.tab === "library" ? "active" : ""}" data-tab="library">练习库</button>
+        <button class="tab ${state.tab === "cases" ? "active" : ""}" data-tab="cases">案例库</button>
         <button class="tab ${state.tab === "long" ? "active" : ""}" data-tab="long">长期走势</button>
         <button class="tab ${state.tab === "mistakes" ? "active" : ""}" data-tab="mistakes">错题本</button>
       </nav>
     </header>
     ${body}
-    <p class="note">训练方法参考公开的双盲训练流程整理，不构成投资建议。形态只说明多空力量，不保证随后涨跌。练习库使用近十年A股前复权行情。</p>
+    <p class="note">训练方法参考公开的双盲训练流程整理，不构成投资建议。形态只说明多空力量，不保证随后涨跌。练习库使用近十年A股前复权行情。案例库使用A股及其他市场的真实日K。</p>
   `;
   drawVisibleCharts();
   watchLibrary();
@@ -1074,6 +1206,12 @@ function render() {
     search.focus();
     search.setSelectionRange(search.value.length, search.value.length);
     state.library.focusSearch = false;
+  }
+  const caseSearch = document.querySelector("#case-search");
+  if (caseSearch && state.cases.focusSearch) {
+    caseSearch.focus();
+    caseSearch.setSelectionRange(caseSearch.value.length, caseSearch.value.length);
+    state.cases.focusSearch = false;
   }
 }
 
@@ -1087,6 +1225,31 @@ app.addEventListener("click", (event) => {
       refreshLibrary().then(() => render());
       return;
     }
+    if (state.tab === "cases") {
+      refreshCases().then(() => render());
+      return;
+    }
+    render();
+    return;
+  }
+  const casePage = event.target.closest("[data-case-page]");
+  if (casePage) {
+    const next = state.cases.page + Number(casePage.dataset.casePage);
+    const maxPage = Math.max(0, Math.ceil(matchedCases().length / 40) - 1);
+    state.cases.page = Math.min(maxPage, Math.max(0, next));
+    state.cases.id = "";
+    render();
+    return;
+  }
+  const caseBtn = event.target.closest("[data-case]");
+  if (caseBtn) {
+    state.cases.id = caseBtn.dataset.case;
+    render();
+    return;
+  }
+  const caseHide = event.target.closest("[data-case-hide]");
+  if (caseHide) {
+    state.cases.hideFuture = caseHide.dataset.caseHide === "1";
     render();
     return;
   }
@@ -1175,6 +1338,20 @@ app.addEventListener("click", (event) => {
 });
 
 app.addEventListener("change", (event) => {
+  if (event.target.id === "case-market") {
+    state.cases.market = event.target.value;
+    state.cases.id = "";
+    state.cases.page = 0;
+    render();
+    return;
+  }
+  if (event.target.id === "case-pattern") {
+    state.cases.pattern = event.target.value;
+    state.cases.id = "";
+    state.cases.page = 0;
+    render();
+    return;
+  }
   const field = event.target.closest("select");
   if (!field || !state.drill) return;
   state.drill.decision[field.name] = field.value;
@@ -1183,6 +1360,14 @@ app.addEventListener("change", (event) => {
 app.addEventListener("input", (event) => {
   if (event.target.name === "reason" && state.drill) {
     state.drill.decision.reason = event.target.value;
+    return;
+  }
+  if (event.target.id === "case-search") {
+    state.cases.query = event.target.value;
+    state.cases.id = "";
+    state.cases.page = 0;
+    state.cases.focusSearch = true;
+    render();
     return;
   }
   if (event.target.id !== "library-search") return;

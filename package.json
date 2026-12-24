@@ -8,7 +8,8 @@
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1 --port 5173",
-    "download": "python scripts/download_ashares.py"
+    "download": "python scripts/download_ashares.py",
+    "cases": "python scripts/collect_cases.py"
   },
   "devDependencies": {
     "vite": "^6.3.5"
