@@ -22,7 +22,7 @@ function paintChart(canvas, candles, options, hoverIndex) {
 
   const showVolume = options.volume !== false && candles.some((item) => item.v);
   const showDates = Boolean(options.showDates && candles[0]?.date);
-  const pad = { top: 18, right: 16, bottom: showDates ? 42 : 28, left: 58 };
+  const pad = { top: 18, right: 16, bottom: showDates ? 54 : 28, left: 58 };
   const volumeH = showVolume ? Math.round((height - pad.top - pad.bottom) * 0.22) : 0;
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom - volumeH - (showVolume ? 8 : 0);
@@ -97,9 +97,10 @@ function paintChart(canvas, candles, options, hoverIndex) {
     ctx.font = "11px Segoe UI, Microsoft YaHei, sans-serif";
     const marks = [0, Math.floor((candles.length - 1) / 2), candles.length - 1];
     marks.forEach((index) => {
-      const label = candles[index].date;
+      const label = shortDateLabel(candles[index].date);
       const x = pad.left + slot * index + slot / 2;
-      ctx.fillText(label, Math.min(Math.max(x - 28, pad.left), width - 78), height - 22);
+      const labelW = Math.max(56, label.length * 7);
+      ctx.fillText(label, Math.min(Math.max(x - labelW / 2, pad.left), width - labelW - 8), height - 30);
     });
   }
 
@@ -136,6 +137,12 @@ function paintChart(canvas, candles, options, hoverIndex) {
   }
 
   canvas._chartLayout = { pad, slot, count: candles.length };
+}
+
+function shortDateLabel(date) {
+  const text = String(date || "");
+  if (text.length >= 16) return text.slice(5, 16);
+  return text;
 }
 
 function bindHover(canvas) {

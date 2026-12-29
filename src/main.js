@@ -1,7 +1,15 @@
 import { comboLessons, singleLessons, allLessons, similarGroups } from "./lessons.js";
 import { guides } from "./guides.js";
 import { drawChart, displayCandles, scalePattern } from "./chart.js";
-import { barsToCandles, classifyTrend, loadCases, loadStatus, loadStock, loadUniverse, normalizeQuery, toWeekly, trendText, volumeAccepted, volumeReadings } from "./market.js";
+import { barsToCandles, classifyTrend, loadCases, loadIntradayCases, loadStatus, loadStock, loadUniverse, normalizeQuery, toWeekly, trendText, volumeAccepted, volumeReadings } from "./market.js";
+import {
+  buildIntradayDrill,
+  caseCandles as intradayCaseCandles,
+  currentIntradayCase,
+  emptyIntradayState,
+  matchedIntradayCases,
+  renderIntraday
+} from "./intraday.js";
 
 const HISTORY_VERSION = "cleared-2026-12-22";
 if (localStorage.getItem("kline-trainer-history-version") !== HISTORY_VERSION) {
@@ -40,6 +48,7 @@ const state = {
     loading: false,
     error: ""
   },
+  intraday: emptyIntradayState(),
   score: loadScore(),
   mistakes: loadJson("kline-trainer-mistakes", [])
 };
@@ -61,18 +70,21 @@ function loadScore() {
   if (raw?.pattern && raw?.decision) {
     if (!raw.long) raw.long = { asked: 0, correct: 0 };
     if (!raw.real) raw.real = { asked: 0, correct: 0 };
+    if (!raw.intraday) raw.intraday = { asked: 0, correct: 0 };
     return raw;
   }
   return {
     pattern: { asked: raw?.asked || 0, correct: raw?.correct || 0 },
     decision: { asked: 0, correct: 0 },
     long: { asked: 0, correct: 0 },
-    real: { asked: 0, correct: 0 }
+    real: { asked: 0, correct: 0 },
+    intraday: { asked: 0, correct: 0 }
   };
 }
 
 if (!state.score.long) state.score.long = { asked: 0, correct: 0 };
 if (!state.score.real) state.score.real = { asked: 0, correct: 0 };
+if (!state.score.intraday) state.score.intraday = { asked: 0, correct: 0 };
 
 function saveScore() {
   localStorage.setItem("kline-trainer-score", JSON.stringify(state.score));
@@ -292,6 +304,7 @@ function moodOf(type) {
     下跌中买入: "想抄在更低的位置",
     卖早: "有一点利润就想走",
     形态看错: "只看了相近的形状",
+    分时形态看错: "只看了相近的形状",
     长期趋势看偏: "被最近几根带着走",
     逆势动作: "想逆着当前结构做",
     读图不完整: "还没看完位置和量能就下结论",
@@ -471,7 +484,8 @@ function clearHistory() {
     pattern: { asked: 0, correct: 0 },
     decision: { asked: 0, correct: 0 },
     long: { asked: 0, correct: 0 },
-    real: { asked: 0, correct: 0 }
+    real: { asked: 0, correct: 0 },
+    intraday: { asked: 0, correct: 0 }
   };
   state.mistakes = [];
   state.ruleBreaks = 0;
@@ -500,7 +514,8 @@ function scoreboard() {
   const decision = state.score.decision;
   const long = state.score.long;
   const real = state.score.real;
-  return `<div class="scoreboard"><span>认形态 <strong>${pattern.correct}/${pattern.asked}</strong>，通过率 <strong>${rateOf(pattern)}%</strong>。决策 <strong>${decision.correct}/${decision.asked}</strong>，通过率 <strong>${rateOf(decision)}%</strong>。真实日K <strong>${real.correct}/${real.asked}</strong>，通过率 <strong>${rateOf(real)}%</strong>。长期走势 <strong>${long.correct}/${long.asked}</strong>，通过率 <strong>${rateOf(long)}%</strong>。</span><button class="btn" data-clear-history="1">清空练习记录</button></div>`;
+  const intraday = state.score.intraday;
+  return `<div class="scoreboard"><span>认形态 <strong>${pattern.correct}/${pattern.asked}</strong>，通过率 <strong>${rateOf(pattern)}%</strong>。决策 <strong>${decision.correct}/${decision.asked}</strong>，通过率 <strong>${rateOf(decision)}%</strong>。真实日K <strong>${real.correct}/${real.asked}</strong>，通过率 <strong>${rateOf(real)}%</strong>。分时形态 <strong>${intraday.correct}/${intraday.asked}</strong>，通过率 <strong>${rateOf(intraday)}%</strong>。长期走势 <strong>${long.correct}/${long.asked}</strong>，通过率 <strong>${rateOf(long)}%</strong>。</span><button class="btn" data-clear-history="1">清空练习记录</button></div>`;
 }
 
 function escapeHtml(text) {
@@ -531,6 +546,7 @@ function renderLearn() {
         <p>${lesson.summary}</p>
         <p>${lesson.meaning}</p>
         <p class="note">位置：${lesson.context}</p>
+        <p class="note">同一形态也可以放到1分钟、3分钟、5分钟和1小时K线上练。先看出现前的位置，再比较实体和影线。</p>
       </section>
     </div>
   `;
@@ -1152,6 +1168,32 @@ function drawVisibleCharts() {
       });
     }
   }
+  const intradayCanvas = document.querySelector("#intraday-chart");
+  if (intradayCanvas) {
+    const drill = state.intraday.drill;
+    if (drill) {
+      const shown = drill.revealed ? (drill.shownFuture || 0) : 0;
+      const candles = shown ? [...drill.visible, ...drill.future.slice(0, shown)] : drill.visible;
+      drawChart(intradayCanvas, candles, {
+        caption: shown ? `虚线右侧是正在揭晓的随后${drill.item.periodLabel}K线` : `${drill.item.periodLabel}K线，名称、时间和后市已隐藏`,
+        revealFrom: shown ? drill.visible.length : null,
+        volume: candles.some((candle) => candle.v),
+        showDates: fullyIntradayRevealed(drill)
+      });
+    } else {
+      const item = currentIntradayCase(state.intraday);
+      if (item) {
+        const hideFuture = state.intraday.hideFuture;
+        const candles = intradayCaseCandles(item, hideFuture);
+        drawChart(intradayCanvas, candles, {
+          caption: hideFuture ? `${item.periodLabel}K线，名称、时间和后市已隐藏` : `真实${item.periodLabel}K线`,
+          revealFrom: hideFuture ? null : (item.patternIndex || 0) + 1,
+          volume: candles.some((candle) => candle.v),
+          showDates: !hideFuture
+        });
+      }
+    }
+  }
   const longCanvas = document.querySelector("#long-chart");
   if (longCanvas && state.longDrill) {
     const revealed = state.longDrill.revealed;
@@ -1163,6 +1205,58 @@ function drawVisibleCharts() {
       showDates: revealed
     });
   }
+}
+
+async function refreshIntraday() {
+  state.intraday.loading = true;
+  state.intraday.error = "";
+  try {
+    state.intraday.data = await loadIntradayCases();
+    if (!state.intraday.data.count) state.intraday.error = "分时案例还没生成。先在项目目录运行 npm run intraday。";
+  } catch {
+    state.intraday.data = { cases: [], periods: [], patterns: [], count: 0, periodLabels: {} };
+    state.intraday.error = "分时案例读取失败。";
+  }
+  state.intraday.loading = false;
+}
+
+function startIntradayDrill() {
+  const drill = buildIntradayDrill(state.intraday);
+  if (!drill) {
+    state.intraday.error = "当前周期还没有可练习的分时案例。";
+    state.intraday.drill = null;
+    render();
+    return;
+  }
+  state.intraday.error = "";
+  state.intraday.view = "home";
+  state.intraday.drill = drill;
+  render();
+}
+
+function answerIntraday(choice) {
+  const drill = state.intraday.drill;
+  if (!drill || drill.revealed) return;
+  drill.picked = choice;
+  drill.revealed = true;
+  drill.shownFuture = 0;
+  state.score.intraday.asked += 1;
+  if (choice === drill.item.pattern) state.score.intraday.correct += 1;
+  else addMistake("分时形态看错", `把${drill.item.periodLabel}${drill.item.pattern}认成了${choice}`, "下一题先看它出现在上涨还是下跌里，再比较相近形态的实体和影线。");
+  saveScore();
+  render();
+}
+
+function advanceIntradayReplay(all = false) {
+  const drill = state.intraday.drill;
+  if (!drill?.revealed) return;
+  if ((drill.shownFuture || 0) >= drill.future.length) return;
+  drill.shownFuture = all ? drill.future.length : Math.min(drill.future.length, (drill.shownFuture || 0) + 1);
+  render();
+}
+
+function fullyIntradayRevealed(drill) {
+  return Boolean(drill?.revealed && (drill.shownFuture || 0) >= drill.future.length);
 }
 
 function render() {
@@ -1178,7 +1272,9 @@ function render() {
             ? renderLong()
             : state.tab === "cases"
               ? renderCases()
-              : renderLearn();
+              : state.tab === "intraday"
+                ? renderIntraday(state.intraday, scoreboard())
+                : renderLearn();
   app.innerHTML = `
     <header class="top">
       <div class="brand">
@@ -1188,6 +1284,7 @@ function render() {
       <nav class="tabs">
         <button class="tab ${state.tab === "single" ? "active" : ""}" data-tab="single">单根K线</button>
         <button class="tab ${state.tab === "combo" ? "active" : ""}" data-tab="combo">组合形态</button>
+        <button class="tab ${state.tab === "intraday" ? "active" : ""}" data-tab="intraday">分时形态</button>
         <button class="tab ${state.tab === "method" ? "active" : ""}" data-tab="method">训练方法</button>
         <button class="tab ${state.tab === "drill" ? "active" : ""}" data-tab="drill">双盲练习</button>
         <button class="tab ${state.tab === "library" ? "active" : ""}" data-tab="library">练习库</button>
@@ -1197,7 +1294,7 @@ function render() {
       </nav>
     </header>
     ${body}
-    <p class="note">训练方法参考公开的双盲训练流程整理，不构成投资建议。形态只说明多空力量，不保证随后涨跌。练习库使用近十年A股前复权行情。案例库使用A股及其他市场的真实日K。</p>
+    <p class="note">训练方法参考公开的双盲训练流程整理，不构成投资建议。形态只说明多空力量，不保证随后涨跌。练习库使用近十年A股前复权行情。案例库使用A股及其他市场的真实日K。分时形态使用真实1分钟、3分钟、5分钟和1小时K线。</p>
   `;
   drawVisibleCharts();
   watchLibrary();
@@ -1212,6 +1309,12 @@ function render() {
     caseSearch.focus();
     caseSearch.setSelectionRange(caseSearch.value.length, caseSearch.value.length);
     state.cases.focusSearch = false;
+  }
+  const intradaySearch = document.querySelector("#intraday-search");
+  if (intradaySearch && state.intraday.focusSearch) {
+    intradaySearch.focus();
+    intradaySearch.setSelectionRange(intradaySearch.value.length, intradaySearch.value.length);
+    state.intraday.focusSearch = false;
   }
 }
 
@@ -1229,6 +1332,75 @@ app.addEventListener("click", (event) => {
       refreshCases().then(() => render());
       return;
     }
+    if (state.tab === "intraday") {
+      refreshIntraday().then(() => render());
+      return;
+    }
+    render();
+    return;
+  }
+  const intraPeriod = event.target.closest("[data-intraday-period]");
+  if (intraPeriod) {
+    state.intraday.period = intraPeriod.dataset.intradayPeriod;
+    state.intraday.id = "";
+    state.intraday.page = 0;
+    if (state.intraday.drill) state.intraday.drill = null;
+    render();
+    return;
+  }
+  const intraView = event.target.closest("[data-intraday-view]");
+  if (intraView) {
+    state.intraday.view = intraView.dataset.intradayView;
+    state.intraday.drill = null;
+    render();
+    return;
+  }
+  if (event.target.closest("[data-start-intraday]")) {
+    startIntradayDrill();
+    return;
+  }
+  const intraAnswer = event.target.closest("[data-intraday-answer]");
+  if (intraAnswer) {
+    answerIntraday(intraAnswer.dataset.intradayAnswer);
+    return;
+  }
+  if (event.target.closest("[data-intraday-replay]")) {
+    advanceIntradayReplay(false);
+    return;
+  }
+  if (event.target.closest("[data-intraday-replay-all]")) {
+    advanceIntradayReplay(true);
+    return;
+  }
+  if (event.target.closest("[data-next-intraday]")) {
+    if (!fullyIntradayRevealed(state.intraday.drill)) return;
+    startIntradayDrill();
+    return;
+  }
+  if (event.target.closest("[data-reset-intraday]")) {
+    state.intraday.drill = null;
+    state.intraday.view = "home";
+    render();
+    return;
+  }
+  const intraPage = event.target.closest("[data-intraday-page]");
+  if (intraPage) {
+    const next = state.intraday.page + Number(intraPage.dataset.intradayPage);
+    const maxPage = Math.max(0, Math.ceil(matchedIntradayCases(state.intraday).length / 40) - 1);
+    state.intraday.page = Math.min(maxPage, Math.max(0, next));
+    state.intraday.id = "";
+    render();
+    return;
+  }
+  const intraCase = event.target.closest("[data-intraday-case]");
+  if (intraCase) {
+    state.intraday.id = intraCase.dataset.intradayCase;
+    render();
+    return;
+  }
+  const intraHide = event.target.closest("[data-intraday-hide]");
+  if (intraHide) {
+    state.intraday.hideFuture = intraHide.dataset.intradayHide === "1";
     render();
     return;
   }
@@ -1352,6 +1524,13 @@ app.addEventListener("change", (event) => {
     render();
     return;
   }
+  if (event.target.id === "intraday-pattern") {
+    state.intraday.pattern = event.target.value;
+    state.intraday.id = "";
+    state.intraday.page = 0;
+    render();
+    return;
+  }
   const field = event.target.closest("select");
   if (!field || !state.drill) return;
   state.drill.decision[field.name] = field.value;
@@ -1367,6 +1546,14 @@ app.addEventListener("input", (event) => {
     state.cases.id = "";
     state.cases.page = 0;
     state.cases.focusSearch = true;
+    render();
+    return;
+  }
+  if (event.target.id === "intraday-search") {
+    state.intraday.query = event.target.value;
+    state.intraday.id = "";
+    state.intraday.page = 0;
+    state.intraday.focusSearch = true;
     render();
     return;
   }
@@ -1394,6 +1581,12 @@ window.addEventListener("keydown", (event) => {
       answerDrill(state.drill.choices[index]);
     }
   }
+  if (state.tab === "intraday" && state.intraday.drill && !state.intraday.drill.revealed) {
+    const index = Number(key) - 1;
+    if (index >= 0 && index < state.intraday.drill.choices.length) {
+      answerIntraday(state.intraday.drill.choices[index]);
+    }
+  }
   if (state.tab === "long" && state.longDrill && !state.longDrill.revealed) {
     const map = { 1: "上升", 2: "下降", 3: "震荡" };
     if (map[key]) answerLong(map[key]);
@@ -1409,6 +1602,13 @@ window.addEventListener("keydown", (event) => {
   }
   if ((key === "n" || key === "enter") && state.tab === "long" && state.longDrill?.revealed) {
     startLongDrill();
+  }
+  if ((key === "n" || key === "enter") && state.tab === "intraday" && state.intraday.drill?.revealed) {
+    if (!fullyIntradayRevealed(state.intraday.drill)) {
+      advanceIntradayReplay(false);
+      return;
+    }
+    startIntradayDrill();
   }
 });
 

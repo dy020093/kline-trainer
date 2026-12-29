@@ -143,3 +143,9 @@ export async function loadCases() {
   if (!response.ok) return { cases: [], markets: [], patterns: [], count: 0 };
   return response.json();
 }
+
+export async function loadIntradayCases() {
+  const response = await fetch("/data/intraday-cases.json", { cache: "no-store" });
+  if (!response.ok) return { cases: [], periods: [], patterns: [], count: 0, periodLabels: {} };
+  return response.json();
+}
