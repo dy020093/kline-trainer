@@ -1,3 +1,5 @@
+const DATA_BASE = `${import.meta.env.BASE_URL}data`;
+
 export function barsToCandles(bars) {
   return bars.map((bar) => ({
     date: bar[0],
@@ -121,31 +123,31 @@ export function normalizeQuery(text) {
 }
 
 export async function loadStatus() {
-  const response = await fetch("/data/status.json", { cache: "no-store" });
+  const response = await fetch(`${DATA_BASE}/status.json`, { cache: "no-store" });
   if (!response.ok) return null;
   return response.json();
 }
 
 export async function loadUniverse() {
-  const response = await fetch("/data/universe.json", { cache: "no-store" });
+  const response = await fetch(`${DATA_BASE}/universe.json`, { cache: "no-store" });
   if (!response.ok) return { stocks: [], count: 0 };
   return response.json();
 }
 
 export async function loadStock(code) {
-  const response = await fetch(`/data/klines/${code}.json`, { cache: "no-store" });
+  const response = await fetch(`${DATA_BASE}/klines/${code}.json`, { cache: "no-store" });
   if (!response.ok) throw new Error("missing");
   return response.json();
 }
 
 export async function loadCases() {
-  const response = await fetch("/data/cases.json", { cache: "no-store" });
+  const response = await fetch(`${DATA_BASE}/cases.json`, { cache: "no-store" });
   if (!response.ok) return { cases: [], markets: [], patterns: [], count: 0 };
   return response.json();
 }
 
 export async function loadIntradayCases() {
-  const response = await fetch("/data/intraday-cases.json", { cache: "no-store" });
+  const response = await fetch(`${DATA_BASE}/intraday-cases.json`, { cache: "no-store" });
   if (!response.ok) return { cases: [], periods: [], patterns: [], count: 0, periodLabels: {} };
   return response.json();
 }

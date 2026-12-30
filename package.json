@@ -8,11 +8,13 @@
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1 --port 5173",
+    "deploy": "npm run build && gh-pages -d dist",
     "download": "python scripts/download_ashares.py",
     "cases": "python scripts/collect_cases.py",
     "intraday": "python scripts/collect_intraday.py"
   },
   "devDependencies": {
+    "gh-pages": "^6.3.0",
     "vite": "^6.3.5"
   }
 }
